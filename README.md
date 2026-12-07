@@ -20,6 +20,13 @@ page-review status --open
 page-review guide
 ```
 
+To let other people read and comment on a page, publish a copy to your own Cloudflare account (free plan is enough). Their comments are a conversation between people, not agent requests, and they show live in your local review:
+
+```sh
+page-review cloud setup
+page-review publish                # pick a known project, or: page-review publish ./report.html
+```
+
 Read the full **[HTML getting-started guide](README.html)** (also available with `page-review guide`) for setup, commands, troubleshooting, data locations, and uninstall instructions. Maintainers: see **[the HTML publishing guide](PUBLISHING.html)**.
 
-MIT license. Review links run on your own computer; this is not a hosted collaboration service.
+MIT license. Review links run on your own computer; published pages live in your own Cloudflare account.

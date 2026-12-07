@@ -167,7 +167,7 @@ export function createRunner({ db, saveDb, emitThread, scheduleWebhook, webhookF
   return { wake, canWake, active: () => [...active.keys()] };
 }
 
-// `context` is what the user @-mentioned ([{ path, dir }]). Codex's sandbox already reads anywhere;
+// `context` is the site's context paths and what the user @-mentioned ([{ path, dir }]). Codex's sandbox already reads anywhere;
 // Claude needs the folders outside the project added, and is kept from editing them.
 export function command(cfg, prompt, session, cwd, context = []) {
   const bypass = cfg.permissions !== "accept-edits";
@@ -219,9 +219,14 @@ function sessionFrom(kind, out) {
 
 export function buildPrompt(site, thread, db, resumed, context = contextPaths(thread, site)) {
   const s = threadSummary(thread, db);
+  const names = (list) => list.map((c) => `\`${tildify(c.path)}${c.dir ? "/" : ""}\``).join(", ");
+  const pinned = context.filter((c) => c.site), mentioned = context.filter((c) => !c.site);
   const refs = context.length
-    ? `The user pointed you at ${context.map((c) => `\`${tildify(c.path)}${c.dir ? "/" : ""}\``).join(", ")} for context (\`@path\` in their messages). ` +
-      `Read and search there as needed to answer; it is reference material, so do not edit it.`
+    ? [
+        pinned.length ? `This site's context (set by the user for every comment on it): ${names(pinned)}.` : "",
+        mentioned.length ? `The user pointed you at ${names(mentioned)} for context (\`@path\` in their messages).` : "",
+        `Read and search there as needed to answer; it is reference material, so do not edit it.`,
+      ].filter(Boolean).join(" ")
     : "";
   const url = pageUrl(site, thread.page);
   const read = `Read the thread in full with the \`review_get\` tool if the page-review MCP tools are available, otherwise with \`page-review get ${thread.id}\`; reply with \`review_reply\` or \`page-review reply ${thread.id} "text"\`. Leave the thread open after replying, even when the work is complete. Only the user resolves threads; do not call review_set_status to resolve or use --resolve.`;

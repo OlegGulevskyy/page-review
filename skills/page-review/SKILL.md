@@ -24,7 +24,8 @@ page-review open http://localhost:3000/ --project /path/to/project
 ```
 
 Give the user the returned review URL. They can select text and click Comment, or
-Alt+click an element. Provider, model, and effort are in Comments → Agent settings.
+Alt+click an element. Provider, model, effort, and context folders (read by every run on
+the site) are in Comments → Agent settings.
 Opening the same target preserves its comments. Prefer `--no-browser` if only a URL
 is needed. Do not create test comments in a user's review.
 
@@ -34,7 +35,8 @@ When a runner names a thread ID, handle only that thread. Read every message usi
 `review_get` or `page-review get THREAD_ID`. Follow project instructions and use the
 thread's `site_context`, `project_root`, and anchor (quote, surrounding text, heading,
 and CSS selector) to find the source and understand the request. `context_paths` lists
-folders or files the user @-mentioned for context: read them as reference, do not edit them.
+folders or files set as the site's context or @-mentioned by the user: read them as
+reference, do not edit them.
 
 Answer questions without changing the page unless a correction is needed. For a
 requested change, edit the real source and rebuild if required. If the request is
@@ -47,6 +49,14 @@ If the user prohibits posting, provide a draft in the current conversation inste
 If the change rewrote the commented text itself, pass its new wording as `anchor_text`
 (`--anchor-text "…"` for the CLI) so the comment stays attached and shows the old text.
 Keep threads open after replying: only the user resolves them. Do not use `--resolve`.
+
+## Shared threads
+
+Threads marked `shared_url` come from a published copy of the page (`page-review publish`).
+They are conversations between people, so they never need a reply and nothing wakes an
+agent for them. Answer one only when the user asks you to. Your reply goes to everyone with the
+link. Publishing a page makes it readable by anyone with the link, so only publish or
+unpublish when the user asks.
 
 ## Check progress
 

@@ -7,6 +7,7 @@
 //   comment client into every HTML response. The same /__review/* routes answer on every port,
 //   so the client always talks to its own origin.
 import http from "node:http";
+import crypto from "node:crypto";
 import net from "node:net";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,14 +15,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadDb, saveDb, newId, now, siteIdFor, threadSummary, moveAnchor, pageUrl, findProjectRoot, DATA_DIR, SITE_FILE } from "./store.js";
 import { createRunner, runnerConfig, KINDS } from "./runner.js";
-import { contextPaths, suggestPaths } from "./paths.js";
+import { contextPaths, resolveContextPaths, suggestPaths, tildify } from "./paths.js";
 import { runnerChoices, updateRunnerSettings } from "./settings.js";
 import { buildStatus, statusHtml } from "./status.js";
 import { VERSION, PACKAGE_ROOT } from "./package.js";
+import { loadCloud, collectFiles, createMirror } from "./cloud.js";
 
 const CONTROL_PORT = Number(process.env.PAGE_REVIEW_PORT || 4848);
 const FIRST_SITE_PORT = CONTROL_PORT + 2;
 const CLIENT_JS = path.join(path.dirname(fileURLToPath(import.meta.url)), "client.js");
+// Pages get the client this server started with: a newer one on disk may need API this server lacks.
+const CLIENT_SOURCE = fs.readFileSync(CLIENT_JS);
 const WEBHOOK_DEBOUNCE_MS = 2500;
 
 const db = loadDb();
@@ -186,11 +190,12 @@ const siteView = (s) => ({
   runner_override: Boolean(s.runnerSettings || s.runner),
   webhook_effective: webhookScope(s).url,
   webhook_scope: webhookScope(s).scope,
+  context_paths: (s.contextPaths || []).map((p) => ({ path: p, label: tildify(p), missing: !fs.existsSync(p) })),
 });
 
 // Paths the user @-mentions come first in the next suggestions.
 function rememberPaths(site, text) {
-  const found = contextPaths({ messages: [{ author: "user", text }] }, site).map((c) => c.path);
+  const found = contextPaths({ messages: [{ author: "user", text }] }, site).filter((c) => !c.site).map((c) => c.path);
   if (!found.length) return;
   db.config ||= {};
   db.config.recentPaths = [...new Set([...found, ...(db.config.recentPaths || [])])].slice(0, 12);
@@ -205,7 +210,7 @@ function scheduleWebhook(site, thread, text) {
     setTimeout(async () => {
       webhookTimers.delete(thread.id);
       const pending = Object.values(db.threads).filter(
-        (t) => t.siteId === site.id && t.status === "open" && t.messages.at(-1)?.author === "user",
+        (t) => t.siteId === site.id && !t.remote && t.status === "open" && t.messages.at(-1)?.author === "user",
       );
       const s = threadSummary(thread, db);
       const body = {
@@ -236,6 +241,77 @@ function scheduleWebhook(site, thread, text) {
 }
 
 const runner = createRunner({ db, saveDb, emitThread, scheduleWebhook, webhookFor });
+const mirror = createMirror({ db, saveDb, emitThread, broadcast });
+
+// ── publishing (see cloud.js) ───────────────────────────────────────────
+
+// `page` is "/" to publish the whole folder, or the page to publish with the files it uses.
+async function publish({ dir, page, title }) {
+  const cloud = loadCloud();
+  if (!cloud?.url || !cloud?.key) throw new Error("Publishing is not set up yet. Run: page-review cloud setup");
+  const site = await registerSite({ dir, page });
+  const { files, bytes, absolute } = collectFiles(site.root, page);
+  const entry = page === "/" ? (files.find((f) => f.path === "/index.html") || files.find((f) => /\.html?$/i.test(f.path))).path : decodeURIComponent(page);
+  const existing = Object.values(db.publications).find((p) => p.siteId === site.id && p.page === page);
+  const pub = existing ? { ...existing } : { id: crypto.randomBytes(16).toString("base64url"), siteId: site.id, page, origin: cloud.url, createdAt: now() };
+  const form = new FormData();
+  const all = [...files, { path: "/__review/client.js", abs: CLIENT_JS }];
+  const name = title || (page === "/" ? path.basename(site.root) : path.basename(entry));
+  form.append("manifest", JSON.stringify({ title: name, entry, files: all.map((f) => ({ path: f.path, type: MIME[path.extname(f.path).toLowerCase()] || "application/octet-stream" })) }));
+  all.forEach((f, i) => form.append(`f${i}`, new Blob([fs.readFileSync(f.abs)])));
+  await mirror.request(pub, "PUT", "/__review/publish", { form });
+  Object.assign(pub, { title: name, entry, files: files.length, bytes, publishedAt: now(), url: `${pub.origin}/p/${pub.id}${page === "/" ? "/" : page}` });
+  db.publications[pub.id] = pub;
+  saveDb(db);
+  mirror.connect(pub);
+  return { ...pub, republished: Boolean(existing), absolute_refs: absolute };
+}
+
+async function unpublish(pub) {
+  try {
+    await mirror.request(pub, "DELETE", "/__review/publish");
+  } catch (e) {
+    if (e.status !== 404) throw e;
+  }
+  mirror.disconnect(pub.id);
+  mirror.forget(pub);
+  delete db.publications[pub.id];
+  saveDb(db);
+}
+
+const publicationView = (p) => ({
+  ...p,
+  live: mirror.connected(p.id),
+  threads: Object.values(db.threads).filter((t) => t.remote === p.id).length,
+  source: db.sites[p.siteId]?.root ? path.join(db.sites[p.siteId].root, p.page === "/" ? "" : decodeURIComponent(p.page)) : null,
+});
+
+// Writes on a shared thread go to the published page; the mirror brings the result back.
+// The owner replies as themselves; agents may reply when asked, but nothing wakes them here.
+async function forwardShared(req, res, t, parts) {
+  const pub = db.publications[t.remote];
+  if (!pub) return send(res, 410, { error: "This shared thread's publication is gone." });
+  const method = req.method;
+  const b = method === "POST" ? await readBody(req) : {};
+  let body;
+  if (parts[2] === "messages") {
+    if (!b.text?.trim()) return send(res, 400, { error: "text is required" });
+    body = b.author === "agent" ? { author: "agent", name: b.name || "Agent", text: b.text } : { name: loadCloud()?.name || "Owner", owner: true, text: b.text };
+  } else if (parts[2] === "status") {
+    if (b.author !== "user" && b.status === "resolved") return send(res, 400, { error: "Only the user can resolve a thread. Leave it open for review." });
+    if (!b.status) return send(res, 200, t); // agent working/idle flags mean nothing on shared threads
+    body = { status: b.status };
+  } else if (parts[2] === "anchor") {
+    return send(res, 200, t); // the local file may have moved on from the published snapshot
+  } else if (!(method === "DELETE" && !parts[2])) return send(res, 404, { error: "not found" });
+  try {
+    const r = await mirror.request(pub, method, `/__review/api/threads/${t.id}${parts[2] ? "/" + parts[2] : ""}`, { body });
+    if (method === "DELETE") return mirror.deleted(pub, t.id), send(res, 200, { ok: true });
+    return send(res, 200, mirror.thread(pub, r));
+  } catch (e) {
+    return send(res, e.status || 502, { error: `The published page did not accept this: ${e.message}` });
+  }
+}
 
 // ── API ─────────────────────────────────────────────────────────────────
 
@@ -258,6 +334,33 @@ async function api(req, res, url) {
       streams.delete(s);
     });
     return;
+  }
+
+  if (parts[0] === "publications") {
+    if (method === "GET" && !parts[1]) {
+      let list = Object.values(db.publications);
+      if (q.get("site")) list = list.filter((p) => p.siteId === q.get("site"));
+      return send(res, 200, list.map(publicationView));
+    }
+    if (method === "POST" && !parts[1]) {
+      const b = await readBody(req);
+      if (!b.dir || !fs.existsSync(b.dir)) return send(res, 400, { error: `no such directory: ${b.dir}` });
+      try {
+        return send(res, 200, await publish(b));
+      } catch (e) {
+        return send(res, e.status || 400, { error: e.message });
+      }
+    }
+    const pub = db.publications[parts[1]];
+    if (!pub) return send(res, 404, { error: "no such publication" });
+    if (method === "DELETE") {
+      try {
+        await unpublish(pub);
+      } catch (e) {
+        return send(res, 502, { error: `Could not unpublish: ${e.message}` });
+      }
+      return send(res, 200, { ok: true });
+    }
   }
 
   if (parts[0] === "paths" && method === "GET") return send(res, 200, suggestPaths(q.get("q") || "", db.sites[q.get("site")], db.config?.recentPaths));
@@ -316,6 +419,11 @@ async function api(req, res, url) {
       if (b.label) site.label = b.label;
       if ("context" in b) site.context = b.context || null;
       try {
+        if ("context_paths" in b) {
+          const paths = resolveContextPaths(b.context_paths || [], site);
+          if (paths.length) site.contextPaths = paths;
+          else delete site.contextPaths;
+        }
         if ("project_root" in b) applyProjectRoot(site, b.project_root);
         if ("runner" in b) applyRunner(site, b.runner);
         if ("runner_settings" in b) {
@@ -369,6 +477,7 @@ async function api(req, res, url) {
     if (!t) return send(res, 404, { error: "no such thread" });
     const site = db.sites[t.siteId];
     if (method === "GET" && !parts[2]) return send(res, 200, { ...threadSummary(t, db), ...t });
+    if (t.remote) return forwardShared(req, res, t, parts);
 
     if (method === "POST" && parts[2] === "messages") {
       const b = await readBody(req);
@@ -424,7 +533,7 @@ async function handle(req, res, site) {
   const url = new URL(req.url, "http://localhost");
   try {
     if (url.pathname === "/__review/client.js") {
-      return send(res, 200, fs.readFileSync(CLIENT_JS), { "content-type": "text/javascript; charset=utf-8" });
+      return send(res, 200, CLIENT_SOURCE, { "content-type": "text/javascript; charset=utf-8" });
     }
     if (url.pathname.startsWith("/__review/api")) return await api(req, res, url);
     if (url.pathname === "/__review/guide") return send(res, 200, fs.readFileSync(path.join(PACKAGE_ROOT, "README.html")), { "content-type": "text/html; charset=utf-8" });
@@ -523,5 +632,6 @@ control.listen(CONTROL_PORT, "127.0.0.1", async () => {
     await startSite(site);
   }
   saveDb(db);
+  mirror.connectAll();
   console.log(`page-review on http://localhost:${CONTROL_PORT} (${Object.keys(db.sites).length} sites, data in ${DATA_DIR})`);
 });

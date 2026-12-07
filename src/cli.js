@@ -9,6 +9,7 @@ import { DATA_DIR, loadDb } from "./store.js";
 import { VERSION, PACKAGE_ROOT } from "./package.js";
 import { setup } from "./setup.js";
 import { buildStatus, printStatus, runnerLabel } from "./status.js";
+import { loadCloud, workerHealth } from "./cloud.js";
 
 const program = new Command();
 const kinds = ["claude", "codex", "webhook", "none"];
@@ -43,6 +44,7 @@ Everyday use:
   page-review open ./website         Review a folder of pages
   page-review open http://localhost:3000 --project ./my-app
   page-review status --open          View pages, comments, and agent setup
+  page-review publish                Share a known page so others can read and comment
   page-review runner codex           Change the default agent
   page-review help open              Read help for one command
 
@@ -103,6 +105,43 @@ program.command("restart").description("Restart the server after an upgrade; sav
   .action(async () => { await stopServer(); await ensureServer(); console.log(`Server restarted: http://localhost:${PORT}/`); });
 program.command("guide").description("Open the getting-started guide")
   .action(async () => { const file = path.join(PACKAGE_ROOT, "README.html"); console.log(file); await browse(file); });
+
+program.command("publish [file-or-folder]").description("Share a copy of a page that anyone with the link can read and comment on")
+  .option("--site <id-or-name>", "Publish from a site page-review already knows (see page-review status)")
+  .option("--page <page>", "With --site: the page to publish, e.g. report.html")
+  .option("--folder", "With --site: publish the site's whole folder")
+  .option("--list", "List the known sites and pages that can be published")
+  .option("--title <title>", "Title shown for the publication")
+  .addHelpText("after", "\nExamples:\n  page-review cloud setup                          One-time: deploy to your Cloudflare account\n  page-review publish                              Pick a known project and page interactively\n  page-review publish ./report.html                Publish one page and the files it uses\n  page-review publish ./site                       Publish a whole folder\n  page-review publish --list                       Show known sites, pages, and what is published\n  page-review publish --site billing-matrix --page billing-overview.html\n  page-review publish --site s_e1d1237d --folder\n\nWith --site, a site with one known page publishes that page; otherwise pass --page or --folder.\nPublishing again updates the copy at the same link and keeps its comments.\nComments on the published page are a conversation between people: agents do not answer them.\nThey also appear in your local review, marked shared, where your replies go to everyone.\n")
+  .action(async (target, options) => (await import("./publish-cli.js")).publishCommand(target, options));
+program.command("unpublish <file-folder-or-link>").description("Take a published copy down and delete its comments")
+  .action(async (target) => {
+    const list = await api("GET", "/publications");
+    let pub = list.find((p) => p.url === target || p.id === target || target.includes(`/p/${p.id}/`));
+    if (!pub && !/^https?:/.test(target)) pub = list.find((p) => p.source === path.resolve(target.replace(/^~(?=\/)/, os.homedir())));
+    if (!pub) throw new Error(`Nothing published for ${target}. See: page-review cloud`);
+    await api("DELETE", `/publications/${pub.id}`);
+    console.log(`Unpublished ${pub.url}. Its ${pub.threads} shared thread${pub.threads === 1 ? " was" : "s were"} deleted.`);
+  });
+program.command("cloud [action]").description("Show publishing status, or 'setup' to deploy to your Cloudflare account")
+  .option("--worker <name>", "Worker name to deploy (default page-review)")
+  .option("--url <address>", "Worker address, when it is not the workers.dev one")
+  .option("--key <key>", "Connect to an already deployed Worker with its PUBLISH_KEY instead of deploying")
+  .option("--as <name>", "Your name on published pages")
+  .addHelpText("after", "\nExamples:\n  page-review cloud setup\n  page-review cloud setup --as \"Oleg\"\n  page-review cloud setup --url https://page-review.me.workers.dev --key …   (second computer)\n  page-review cloud\n\nSetup uses wrangler (fetched with npx) and your Cloudflare sign-in; the free plan is enough.\nIn scripts, set CLOUDFLARE_API_TOKEN instead of signing in.\n")
+  .action(async (action, options) => {
+    if (action === "setup") return (await import("./cloud-setup.js")).cloudSetup(options);
+    if (action) throw new Error(`Unknown action '${action}'. Use: page-review cloud setup`);
+    const cloud = loadCloud();
+    if (!cloud?.url) return console.log("Publishing is not set up. Run: page-review cloud setup");
+    let state = "reachable";
+    try { const h = await workerHealth(cloud.url, cloud.key); if (!h.owner) state = "reachable, but it does not accept your key"; }
+    catch (e) { state = `not reachable: ${e.message}`; }
+    console.log(`\nWorker   ${cloud.url} (${state})\nYou are  ${cloud.name}\n`);
+    const list = await api("GET", "/publications");
+    if (!list.length) console.log("Nothing published yet. Try: page-review publish ./report.html\n");
+    for (const p of list) console.log(`${p.live ? "●" : "○"} ${p.url}\n   ${p.source || "(source folder missing)"} · ${p.threads} thread${p.threads === 1 ? "" : "s"} · updated ${new Date(p.publishedAt).toLocaleString()}\n`);
+  });
 
 program.command("runner [provider]").description("Show or change the default agent, model, and effort")
   .addOption(new Option("--model <name>", "Provider model name (use default to reset)"))

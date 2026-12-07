@@ -1,6 +1,8 @@
 // page-review client: comment threads on any page. Injected by the page-review server.
 // Select text and press "Comment", or Alt+click an element. Threads live in the side panel;
 // agent replies and page edits arrive live.
+// On a published page (data-mode="hosted", served by worker/index.js under data-base) it is a
+// plain discussion between people: each browser picks a display name, and nothing answers.
 (() => {
   if (window.__pageReview) return;
   window.__pageReview = true;
@@ -8,15 +10,38 @@
   const script = document.currentScript || document.querySelector('script[src*="/__review/client.js"]');
   const SITE = script?.dataset.site;
   const KIND = script?.dataset.kind || "dir";
-  const API = "/__review/api";
+  const HOSTED = script?.dataset.mode === "hosted";
+  const BASE = HOSTED ? script.dataset.base || "" : "";
+  const API = BASE + "/__review/api";
   const STATE_KEY = "__page_review_state";
   const LAYOUT_KEY = "__page_review_layout";
   const SEEN_KEY = `__page_review_seen:${SITE}`;
   const page = (() => {
-    let p = location.pathname;
+    let p = location.pathname.slice(BASE.length) || "/";
     if (KIND === "dir" && p.endsWith("/")) p += "index.html";
     return p;
   })();
+
+  // Who is writing. Locally that is always the owner; on a published page each browser keeps a
+  // random id (to tell its own messages) and the name it chose.
+  const NAME_KEY = "__page_review_name", VISITOR_KEY = "__page_review_visitor";
+  const stored = (k) => { try { return localStorage.getItem(k) || ""; } catch { return ""; } };
+  const store = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+  let myName = HOSTED ? stored(NAME_KEY) : "";
+  const VISITOR = HOSTED ? stored(VISITOR_KEY) || Math.random().toString(36).slice(2, 12) : "";
+  if (HOSTED) store(VISITOR_KEY, VISITOR);
+  const mine = (m) => m.author === "user" && (HOSTED ? m.visitor === VISITOR : !m.name || m.owner);
+  function ensureName() {
+    if (!HOSTED || myName) return true;
+    const n = (prompt("Your name, shown next to your comments:") || "").trim().slice(0, 40);
+    if (!n) return false;
+    myName = n;
+    store(NAME_KEY, n);
+    showIdentity();
+    return true;
+  }
+  const authorship = () => (HOSTED ? { name: myName, visitor: VISITOR } : {});
+  let publication = null; // locally: the published copy of this page, if there is one
 
   let threads = [];
   let filter = "open";
@@ -59,7 +84,7 @@
     <button class="sel-btn" hidden>💬 Comment</button>
     <div class="composer" hidden>
       <div class="quote"></div>
-      <textarea placeholder="Ask a question or request a change. Type @ to point at a folder for context.  (⌘↵ to send)"></textarea>
+      <textarea placeholder="${HOSTED ? "Add a comment…  (⌘↵ to send)" : "Ask a question or request a change. Type @ to point at a folder for context.  (⌘↵ to send)"}"></textarea>
       <div class="row"><span class="hint">Esc to cancel</span><button class="ghost cancel">Cancel</button><button class="primary send">Comment</button></div>
     </div>
     <aside class="panel" tabindex="-1">
@@ -67,25 +92,39 @@
         <div class="tabs"><button data-f="open">Open</button><button data-f="resolved">Resolved</button><button data-f="all">All</button></div>
         <button class="dock-btn" title="Move panel" aria-haspopup="menu" aria-expanded="false"></button>
         <div class="dock-menu" role="menu" hidden>${["left", "bottom", "right"].map((d) => `<button role="menuitemradio" data-dock="${d}">${dockIcon(d)}Dock ${d}</button>`).join("")}</div>
-        <button class="close" title="Close">✕</button></header>
+        <button class="close" title="Close (${SHORTCUT})">✕</button></header>
       <div class="resizer" title="Drag to resize, double-click to reset"></div>
-      <details class="settings">
-        <summary>Agent settings</summary>
-        <form class="settings-form">
-          <fieldset disabled>
-            <label>Provider<select name="provider" aria-label="Provider"></select></label>
-            <label class="model-field">Model<select name="model" aria-label="Model"></select></label>
-            <label class="custom-model-field" hidden>Custom model<input name="customModel" aria-label="Custom model" placeholder="Model ID or alias"></label>
-            <label class="effort-field">Effort<select name="effort" aria-label="Effort"></select></label>
-            <p class="settings-hint">Applies to the next run on this site. Running agents keep their settings.</p>
-            <div class="row"><button type="button" class="ghost settings-defaults">Use defaults</button><button class="primary" type="submit">Save</button></div>
-          </fieldset>
-          <p class="settings-status" role="status">Loading settings…</p>
-        </form>
-      </details>
+      <section class="agent"${HOSTED ? " hidden" : ""}>
+        <button type="button" class="agent-bar" aria-expanded="false" title="Agent settings">
+          <svg class="agent-ico" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M8 1.5l1.6 4.2 4.4.3-3.4 2.8 1.1 4.3L8 10.7 4.3 13.1l1.1-4.3L2 6l4.4-.3z" fill="currentColor"/></svg>
+          <span class="agent-summary">Loading…</span>
+          <span class="agent-ctx" hidden></span>
+          <svg class="chev" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path d="M6 3.5L10.5 8 6 12.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <div class="agent-body" hidden>
+          <form class="settings-form">
+            <fieldset disabled>
+              <div class="fields">
+                <label class="wide">Provider<select name="provider" aria-label="Provider"></select></label>
+                <label class="model-field">Model<select name="model" aria-label="Model"></select></label>
+                <label class="effort-field">Effort<select name="effort" aria-label="Effort"></select></label>
+                <label class="custom-model-field wide" hidden>Custom model<input name="customModel" aria-label="Custom model" placeholder="Model ID or alias"></label>
+              </div>
+              <p class="settings-hint" hidden></p>
+              <div class="row"><span class="settings-status" role="status">Loading settings…</span><button type="button" class="link settings-defaults" title="Use the global provider, model and effort">Reset</button><button class="primary sm" type="submit" title="Applies to the next run on this site. Running agents keep their settings.">Save</button></div>
+            </fieldset>
+          </form>
+          <div class="context-paths">
+            <div class="sub-h">Context folders <span title="Every run on this site can read these, as if each comment @-mentioned them. Agents do not edit them.">· read by every run</span></div>
+            <ul class="context-list"></ul>
+            <div class="context-add"><input class="context-input" aria-label="Add a context folder" placeholder="Add a folder: ~/dev/api, ../web, or a name" autocomplete="off" spellcheck="false"><button type="button" class="ghost sm context-add-btn" title="Add folder">Add</button></div>
+            <p class="context-status" role="status" hidden></p>
+          </div>
+        </div>
+      </section>
       <div class="list"></div>
-      <footer>Select text and press <kbd>Comment</kbd>, or <kbd>Alt</kbd>+click an element. <kbd>${SHORTCUT}</kbd> toggles this panel.</footer>
-      <footer class="reload-note" hidden>Page updated. It refreshes when you finish writing.</footer>
+      <div class="reload-note" hidden>Page updated. It refreshes when you finish writing.</div>
+      <footer class="identity" hidden></footer>
     </aside>
     <button class="launcher" title="Comments (${SHORTCUT})"><span class="ico">💬</span><span class="count"></span></button>
     <div class="mention-menu" role="listbox" hidden></div>`;
@@ -290,9 +329,10 @@
 
   // Save where a rewritten anchor went, once per thread per page load. The server keeps the
   // first quoted text as `original` so the thread still shows what the comment was about.
+  // A shared thread is only healed on the published page: the local file may have moved on.
   const healed = new Set();
   function heal(t, r) {
-    if (healed.has(t.id)) return;
+    if (healed.has(t.id) || t.remote) return;
     healed.add(t.id);
     const anchor = r.el ? elementAnchor(r.el) : textAnchor(r.range);
     if (!(anchor.exact || anchor.snippet || "").trim()) return;
@@ -344,9 +384,10 @@
   const visible = () => threads.filter((t) => filter === "all" || t.status === filter);
   const numberOf = (t) => threads.indexOf(t) + 1;
 
-  // A thread is news when the agent replied or its status changed since the user last saw it.
-  const seenKey = (t) => `${t.messages.filter((m) => m.author === "agent").length}:${t.status}`;
-  const isNew = (t) => (t.id in seen ? seen[t.id] !== seenKey(t) : t.messages.some((m) => m.author === "agent"));
+  // A thread is news when someone else (an agent, or another person) wrote or its status changed
+  // since the user last saw it.
+  const seenKey = (t) => `${t.messages.filter((m) => !mine(m)).length}:${t.status}`;
+  const isNew = (t) => (t.id in seen ? seen[t.id] !== seenKey(t) : t.messages.some((m) => !mine(m)));
 
   // Everything in an open panel counts as seen.
   function markSeen() {
@@ -380,7 +421,7 @@
       : null;
     list.innerHTML = items.length
       ? items.map(card).join("")
-      : `<div class="empty">${filter === "open" ? "No open comments." : "Nothing here yet."}</div>`;
+      : `<div class="empty"><b>${filter === "open" ? "No open comments" : "Nothing here yet"}</b>${HOSTED || filter === "open" ? `<span>Select text and press <kbd>Comment</kbd>, or <kbd>Alt</kbd>+click an element.</span><span><kbd>${SHORTCUT}</kbd> toggles this panel.</span>` : ""}</div>`;
     for (const t of items) {
       const ta = list.querySelector(`[data-id="${t.id}"] textarea`);
       if (ta && drafts[t.id]) ta.value = drafts[t.id];
@@ -397,15 +438,18 @@
     if (r?.moved) heal(t, r);
     const quote = t.anchor?.exact || t.anchor?.snippet || "";
     const was = t.anchor?.original?.trim() !== quote.trim() ? t.anchor?.original?.trim() || "" : "";
-    const working = t.status === "open" && t.agent !== "idle" && t.messages.at(-1)?.author === "user";
+    const working = t.status === "open" && (t.agent === "pending" || t.agent === "working") && t.messages.at(-1)?.author === "user";
     return `<article class="card ${t.id === activeId ? "active" : ""} ${t.status}" data-id="${t.id}">
       <div class="top"><span class="num">${numberOf(t)}</span>
         <span class="q">${t.anchor?.kind === "element" ? `&lt;${esc(t.anchor.tag)}&gt; ` : ""}${esc(quote.slice(0, 140))}${quote.length > 140 ? "…" : ""}${was ? `<span class="was" title="The page was edited since this comment">was <s>${esc(was.slice(0, 140))}${was.length > 140 ? "…" : ""}</s></span>` : ""}</span>
-        ${fresh.has(t.id) ? `<span class="tag new">new</span>` : ""}${r ? "" : `<span class="tag">detached</span>`}</div>
-      ${t.messages.map((m, i) => `<div class="msg ${m.author}"><div class="who"><span class="av">${m.author === "agent" ? "✳" : "You".slice(0, 1)}</span>${m.author === "agent" ? esc(m.name || "Claude") : "You"}<span class="at">${ago(m.at)}</span>${m.author === "agent" ? `<button class="copy" data-i="${i}" title="Copy reply">Copy</button>` : ""}</div><div class="txt">${md(m.text)}</div></div>`).join("")}
+        ${fresh.has(t.id) ? `<span class="tag new">new</span>` : ""}${t.remote ? `<span class="tag shared" title="On the published page: replies here go to everyone there">shared</span>` : ""}${r ? "" : `<span class="tag">detached</span>`}</div>
+      ${t.messages.map((m, i) => {
+        const name = m.author === "agent" ? m.name || "Claude" : mine(m) ? "You" : m.name || "Guest";
+        return `<div class="msg ${m.author} ${mine(m) ? "" : "other"}"><div class="who"><span class="av">${m.author === "agent" ? "✳" : esc(name.slice(0, 1).toUpperCase())}</span>${esc(name)}${m.owner && HOSTED ? `<span class="role">owner</span>` : ""}<span class="at">${ago(m.at)}</span>${m.author === "agent" ? `<button class="copy" data-i="${i}" title="Copy reply">Copy</button>` : ""}</div><div class="txt">${md(m.text)}</div></div>`;
+      }).join("")}
       ${working ? `<div class="working"><span class="dot"></span>${t.agent === "working" ? `${t.worker || "Claude"} is working on it…` : `Waiting for ${t.worker || "the agent"}…`}</div>` : ""}
-      <div class="reply"><textarea rows="1" placeholder="Reply…  (@ for a folder)"></textarea>
-        <div class="row">${t.status === "open" ? `<button class="ghost resolve">Resolve</button>` : `<button class="ghost reopen">Reopen</button>`}<button class="ghost del" title="Delete thread">Delete</button><button class="primary send-reply">Reply</button></div></div>
+      <div class="reply"><textarea rows="1" placeholder="${HOSTED ? "Reply…" : t.remote ? "Reply on the published page…" : "Reply…  (@ for a folder)"}"></textarea>
+        <div class="row">${t.status === "open" ? `<button class="ghost resolve">Resolve</button>` : `<button class="ghost reopen">Reopen</button>`}${HOSTED ? "" : `<button class="ghost del" title="${t.remote ? "Delete for everyone" : "Delete thread"}">Delete</button>`}<button class="primary send-reply">Reply</button></div></div>
     </article>`;
   }
 
@@ -588,17 +632,71 @@
     modelInput.value = local ? (custom ? "__custom__" : model || "") : "";
     customModelInput.value = custom ? model : "";
     updateEfforts(local ? effort : "");
-    $(".settings-hint").textContent = provider?.id === "webhook"
-      ? "Uses this site's configured webhook. Model and effort are configured by its receiver."
-      : provider?.id === "none" ? "Automatic replies are off for the next comment on this site."
-      : "Applies to the next run on this site. Running agents keep their settings.";
+    const hint = $(".settings-hint");
+    hint.textContent = provider?.id === "webhook" ? "Uses this site's configured webhook. Its receiver picks the model and effort."
+      : provider?.id === "none" ? "Comments on this site get no automatic reply." : "";
+    hint.hidden = !hint.textContent;
   }
 
-  function showSettings(site) {
-    providerInput.value = site.runner_settings.kind;
-    updateModels(site.runner_settings.model, site.runner_settings.effort);
-    $(".settings-status").textContent = site.runner_override ? "Saved for this site." : "Using global defaults.";
+  // The bar above the list always shows who answers and how many context folders they get;
+  // clicking it opens the settings.
+  const agentBar = $(".agent-bar"), agentBody = $(".agent-body");
+  const AGENT_OPEN_KEY = "__page_review_agent_open";
+  function toggleAgent(open = agentBody.hidden) {
+    agentBody.hidden = !open;
+    agentBar.setAttribute("aria-expanded", open);
+    store(AGENT_OPEN_KEY, open ? "1" : "");
   }
+  agentBar.addEventListener("click", () => toggleAgent());
+  if (stored(AGENT_OPEN_KEY)) toggleAgent(true);
+
+  function showSettings(site) {
+    const { kind, model, effort } = site.runner_settings;
+    providerInput.value = kind;
+    updateModels(model, effort);
+    $(".settings-status").textContent = site.runner_override ? "Saved for this site" : "Using global defaults";
+    const name = choices.find((c) => c.id === kind)?.name || kind;
+    $(".agent-summary").innerHTML = kind === "none" ? "<b>Automatic replies off</b>"
+      : `<b>${esc(name)}</b>${[model, effort].filter(Boolean).map((v) => ` · ${esc(v)}`).join("")}${site.runner_override ? "" : ' <span class="dim">· defaults</span>'}`;
+  }
+
+  // Context folders save as soon as they are added or removed, apart from the provider form.
+  const contextInput = $(".context-input"), contextList = $(".context-list");
+  let contextPaths = [];
+  const contextStatus = (text) => { $(".context-status").textContent = text; $(".context-status").hidden = !text; };
+  const FOLDER = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1.75 4.25c0-.69.56-1.25 1.25-1.25h3.1l1.5 1.5H13c.69 0 1.25.56 1.25 1.25v6.25c0 .69-.56 1.25-1.25 1.25H3c-.69 0-1.25-.56-1.25-1.25z" fill="none" stroke="currentColor" stroke-width="1.3"/></svg>`;
+  function showContext(site) {
+    // A server started before context folders existed ignores them: say so instead of dropping them silently.
+    const stale = !("context_paths" in site);
+    contextInput.disabled = $(".context-add-btn").disabled = stale;
+    if (stale) contextStatus("Restart the server to use context folders: page-review restart");
+    const list = site.context_paths || [];
+    contextPaths = list.map((c) => c.path);
+    const parent = (label) => label.slice(0, label.lastIndexOf("/")) || "/";
+    contextList.innerHTML = list.map((c, i) =>
+      `<li${c.missing ? ' class="missing"' : ""} title="${esc(c.missing ? `Not found, so agents skip it: ${c.path}` : c.path)}">${FOLDER}<b>${esc(c.label.split("/").pop() || c.label)}</b><span>${esc(parent(c.label))}</span><button type="button" data-i="${i}" title="Remove" aria-label="Remove ${esc(c.label)}">✕</button></li>`).join("");
+    const chip = $(".agent-ctx");
+    chip.hidden = !list.length;
+    chip.innerHTML = `${FOLDER}${list.length}`;
+    chip.title = `Context folders:\n${list.map((c) => c.label).join("\n")}`;
+  }
+  async function saveContext(paths, done) {
+    contextStatus("");
+    try {
+      showContext(await call("PATCH", `/sites/${SITE}`, { context_paths: paths }));
+      done?.();
+    } catch (e) { contextStatus(e.message); }
+  }
+  function addContext() {
+    const p = contextInput.value.trim();
+    if (p) saveContext([...contextPaths, p], () => { contextInput.value = ""; closeMention(); });
+  }
+  $(".context-add-btn").addEventListener("click", addContext);
+  contextInput.addEventListener("keydown", (e) => { if (e.key === "Enter") e.preventDefault(), addContext(); });
+  contextList.addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-i]");
+    if (b) saveContext(contextPaths.filter((_, i) => i !== Number(b.dataset.i)));
+  });
 
   async function loadSettings() {
     try {
@@ -606,8 +704,12 @@
       choices = config.runner_choices;
       providerInput.innerHTML = choices.map((c) => option(c.id, c.name)).join("");
       showSettings(sites.find((s) => s.id === SITE));
+      showContext(sites.find((s) => s.id === SITE));
       settingsForm.querySelector("fieldset").disabled = false;
-    } catch (e) { $(".settings-status").textContent = `Could not load settings: ${e.message}`; }
+    } catch (e) {
+      $(".settings-status").textContent = `Could not load settings: ${e.message}`;
+      $(".agent-summary").textContent = "Agent settings unavailable";
+    }
   }
 
   async function saveSettings(settings) {
@@ -620,8 +722,8 @@
   providerInput.addEventListener("change", () => updateModels());
   modelInput.addEventListener("change", () => updateEfforts());
   customModelInput.addEventListener("input", () => updateEfforts());
-  settingsForm.addEventListener("input", () => { $(".settings-status").textContent = "Unsaved changes."; });
-  settingsForm.addEventListener("change", () => { $(".settings-status").textContent = "Unsaved changes."; });
+  settingsForm.addEventListener("input", () => { $(".settings-status").textContent = "Unsaved changes"; });
+  settingsForm.addEventListener("change", () => { $(".settings-status").textContent = "Unsaved changes"; });
   settingsForm.addEventListener("submit", (e) => {
     e.preventDefault();
     if (modelInput.value === "__custom__" && !selectedModel()) {
@@ -633,7 +735,7 @@
   $(".settings-defaults").addEventListener("click", () => saveSettings(null));
 
   function upsert(t) {
-    if (t.siteId !== SITE || t.page !== page) return;
+    if ((!HOSTED && t.siteId !== SITE) || t.page !== page) return;
     const i = threads.findIndex((x) => x.id === t.id);
     if (i === -1) threads.push(t);
     else threads[i] = t;
@@ -646,16 +748,44 @@
     if (activeId) focusThread(activeId, false);
   }
 
-  const es = new EventSource(`${API}/events?site=${SITE}`);
-  es.onmessage = (e) => {
-    const ev = JSON.parse(e.data);
+  function onEvent(ev) {
     if (ev.type === "thread") upsert(ev.thread);
     if (ev.type === "deleted") (threads = threads.filter((t) => t.id !== ev.id)), render();
-    if (ev.type === "reload" && ("/" + ev.file === decodeURIComponent(page) || /\.(css|m?js|svg)$/i.test(ev.file))) {
+    if (ev.type === "reload" && (ev.all || "/" + ev.file === decodeURIComponent(page) || /\.(css|m?js|svg)$/i.test(ev.file))) {
       reloadPending = true;
       flushReload();
     }
-  };
+  }
+  // A published page talks to a Durable Object over a WebSocket; catch up after every reconnect.
+  function listen(delay = 1000, reconnect = false) {
+    if (!HOSTED) return void (new EventSource(`${API}/events?site=${SITE}`).onmessage = (e) => onEvent(JSON.parse(e.data)));
+    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${API}/events`);
+    let ping;
+    ws.onopen = () => {
+      delay = 1000;
+      ping = setInterval(() => ws.send("ping"), 30000);
+      if (reconnect) load();
+    };
+    ws.onmessage = (e) => e.data !== "pong" && onEvent(JSON.parse(e.data));
+    ws.onclose = (e) => {
+      clearInterval(ping);
+      if (e.code !== 4004) setTimeout(() => listen(Math.min(delay * 2, 30000), true), delay);
+    };
+  }
+  listen();
+
+  // The footer line under the hints: your name on a published page, the shared link locally.
+  function showIdentity() {
+    const el = $(".identity");
+    if (HOSTED) el.innerHTML = myName ? `<span>Commenting as <b>${esc(myName)}</b></span><button class="link rename">Change name</button>` : "<span>Comments here are visible to everyone with the link.</span>";
+    else if (publication) el.innerHTML = `<span class="tag shared">shared</span><span>Published copy: its comments show here, tagged.</span><a href="${esc(publication.url)}" target="_blank" rel="noreferrer">Open ↗</a>`;
+    el.hidden = !(HOSTED || publication);
+  }
+  $(".identity").addEventListener("click", (e) => {
+    if (!e.target.closest(".rename")) return;
+    const n = (prompt("Your name, shown next to your comments:", myName) || "").trim().slice(0, 40);
+    if (n) (myName = n), store(NAME_KEY, n), showIdentity();
+  });
 
   // ── never lose work in progress ────────────────────────────────────────
   // Live reloads wait while a comment or reply is being written, and drafts
@@ -681,7 +811,9 @@
   // ── @path mentions ─────────────────────────────────────────────────────
   // Typing @ in a comment or reply suggests folders (recent ones and the projects next to this
   // one, or the contents of a typed path); the agent gets read access to what is mentioned.
-  let mention = null; // { ta, start, items, index }
+  // The context folder field suggests the same way, without the @. There Enter adds what is typed
+  // until ↓ picks a suggestion (except while searching by name, when the first one is picked).
+  let mention = null; // { ta, start, items, index, bare }
   let mentionSeq = 0;
   function closeMention() {
     mentionSeq++;
@@ -690,7 +822,8 @@
   }
   async function updateMention(ta) {
     const before = ta.value.slice(0, ta.selectionStart);
-    const m = ta.selectionStart === ta.selectionEnd && before.match(/(?:^|[\s(])@("[^"\n]*|[^\s"()]*)$/);
+    const bare = ta === contextInput;
+    const m = !HOSTED && ta.selectionStart === ta.selectionEnd && (bare ? [before, before] : before.match(/(?:^|[\s(])@("[^"\n]*|[^\s"()]*)$/));
     if (!m) return closeMention();
     const seq = ++mentionSeq;
     let items = [], error = null;
@@ -698,13 +831,14 @@
     catch (e) { error = /not found/.test(e.message) ? "Folder suggestions need a newer server. Run page-review restart." : e.message; }
     if (seq !== mentionSeq) return; // a later keystroke asked again
     if (!items.length && !error) return closeMention();
-    mention = { ta, start: before.length - m[1].length - 1, items, index: 0, error };
+    const index = bare && /\/$/.test(m[1]) ? -1 : 0;
+    mention = { ta, start: bare ? 0 : before.length - m[1].length - 1, items, index, error, bare };
     renderMention();
   }
   function renderMention() {
     mentionMenu.innerHTML = mention.items
       .map((it, i) => `<button type="button" role="option" data-i="${i}" class="${i === mention.index ? "on" : ""}"><span>${it.dir ? "📁" : "📄"}</span><b>${esc(it.label)}</b><span class="where">${esc(it.detail)}</span></button>`)
-      .join("") + `<div class="mention-hint">${mention.error ? esc(mention.error) : "↵ or Tab to pick · Esc to close"}</div>`;
+      .join("") + `<div class="mention-hint">${mention.error ? esc(mention.error) : mention.index < 0 ? "↵ to add this folder · ↓ to pick one inside" : "↵ or Tab to pick · Esc to close"}</div>`;
     mentionMenu.hidden = false;
     const r = mention.ta.getBoundingClientRect();
     const width = Math.max(r.width, 300);
@@ -721,22 +855,23 @@
   function pickMention(i) {
     const { ta, start, items } = mention;
     const it = items[i];
-    const text = /\s/.test(it.insert) ? `@"${it.insert}" ` : `@${it.insert}${it.dir ? "" : " "}`;
+    const text = mention.bare ? it.insert : /\s/.test(it.insert) ? `@"${it.insert}" ` : `@${it.insert}${it.dir ? "" : " "}`;
     ta.value = ta.value.slice(0, start) + text + ta.value.slice(ta.selectionStart);
     ta.setSelectionRange(start + text.length, start + text.length);
     ta.focus();
     ta.dispatchEvent(new Event("input", { bubbles: true, composed: true })); // saves the draft and refreshes the menu
   }
   root.addEventListener("input", (e) => {
-    if (e.target.tagName === "TEXTAREA") updateMention(e.target);
+    if (e.target.tagName === "TEXTAREA" || e.target === contextInput) updateMention(e.target);
   });
   root.addEventListener("click", (e) => {
-    if (e.target.tagName === "TEXTAREA") updateMention(e.target);
+    if (e.target.tagName === "TEXTAREA" || e.target === contextInput) updateMention(e.target);
   });
   root.addEventListener("focusout", (e) => {
     if (e.target === mention?.ta) setTimeout(() => mention && root.activeElement !== mention.ta && closeMention(), 0);
   });
   list.addEventListener("scroll", () => mention && closeMention());
+  agentBody.addEventListener("scroll", () => mention && closeMention());
   // Captured before the composer's and panel's own keys: Enter picks instead of adding a line, Esc only closes the menu.
   root.addEventListener(
     "keydown",
@@ -744,8 +879,10 @@
       if (!mention || e.target !== mention.ta) return;
       const n = mention.items.length;
       if (!n && e.key !== "Escape") return;
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") (mention.index = (mention.index + (e.key === "ArrowDown" ? 1 : n - 1)) % n), renderMention();
-      else if ((e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.shiftKey) || e.key === "Tab") pickMention(mention.index);
+      const down = e.key === "ArrowDown";
+      if (down || e.key === "ArrowUp") (mention.index = mention.index < 0 ? (down ? 0 : n - 1) : (mention.index + (down ? 1 : n - 1)) % n), renderMention();
+      else if (e.key === "Enter" && mention.index < 0) return; // the context field adds what is typed
+      else if ((e.key === "Enter" && !e.metaKey && !e.ctrlKey && !e.shiftKey) || e.key === "Tab") pickMention(Math.max(0, mention.index));
       else if (e.key === "Escape") closeMention();
       else return;
       e.preventDefault();
@@ -779,8 +916,8 @@
   async function submitComment() {
     const ta = composer.querySelector("textarea");
     const text = ta.value.trim();
-    if (!text || !pendingAnchor) return;
-    const t = await call("POST", "/threads", { siteId: SITE, page, anchor: pendingAnchor, text });
+    if (!text || !pendingAnchor || !ensureName()) return;
+    const t = await call("POST", "/threads", { siteId: SITE, page, anchor: pendingAnchor, text, ...authorship() });
     closeComposer();
     getSelection()?.removeAllRanges();
     upsert(t);
@@ -869,14 +1006,15 @@
       setTimeout(() => (copyBtn.textContent = "Copy"), 1500);
     } else if (e.target.closest(".send-reply")) {
       const text = ta.value.trim();
-      if (!text) return;
+      if (!text || !ensureName()) return;
       delete drafts[id];
       closeMention();
-      upsert(await call("POST", `/threads/${id}/messages`, { author: "user", text }));
+      upsert(await call("POST", `/threads/${id}/messages`, { author: "user", text, ...authorship() }));
     } else if (e.target.closest(".resolve")) upsert(await call("POST", `/threads/${id}/status`, { status: "resolved", author: "user" }));
     else if (e.target.closest(".reopen")) upsert(await call("POST", `/threads/${id}/status`, { status: "open" }));
     else if (e.target.closest(".del")) {
-      if (confirm("Delete this thread?")) await call("DELETE", `/threads/${id}`);
+      const shared = threads.find((t) => t.id === id)?.remote;
+      if (confirm(shared ? "Delete this thread for everyone on the published page?" : "Delete this thread?")) await call("DELETE", `/threads/${id}`);
     } else if (!e.target.closest("textarea, a")) {
       // A drag-select ends in a click; re-rendering the list here would wipe the selection.
       const sel = root.getSelection?.() || getSelection();
@@ -904,7 +1042,14 @@
   });
 
   load();
-  loadSettings();
+  showIdentity();
+  if (!HOSTED) {
+    loadSettings();
+    call("GET", `/publications?site=${SITE}`).then((list) => {
+      publication = list.find((p) => p.page === "/" || p.page === page) || null;
+      showIdentity();
+    }, () => {});
+  }
   // Reopen a comment that was being written when the page reloaded, after scroll is restored.
   if (restoredComposer) setTimeout(() => {
     const { anchor, text } = restoredComposer;
@@ -956,22 +1101,44 @@
     .tabs{display:flex;gap:2px;background:#efeff2;border-radius:8px;padding:2px;margin-left:auto} .tabs button{border:0;background:none;padding:4px 9px;border-radius:6px;color:var(--sub);font-size:12.5px} .tabs button.on{background:#fff;color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.08)}
     .close{border:0;background:none;color:var(--sub);font-size:15px;padding:4px}
     .list{flex:1;min-height:0;overflow:auto;padding:12px;overscroll-behavior:contain}
-    .settings{padding:10px 16px;border-bottom:1px solid var(--line);background:#fff;max-height:55%;overflow:auto}
-    .settings summary{cursor:pointer;font-weight:600} .settings form{margin-top:10px}
-    .settings fieldset{border:0;margin:0;padding:0;min-width:0}
-    .settings label{display:block;margin:8px 0;font-size:12px;color:var(--sub)}
-    .settings select,.settings input{display:block;width:100%;margin-top:3px;padding:7px 8px;border:1px solid var(--line);border-radius:7px;font:inherit;color:var(--ink);background:#fff}
-    .settings-hint,.settings-status{font-size:12px;color:var(--sub);margin:8px 0 0}
-    .empty{color:var(--sub);text-align:center;margin-top:40px}
-    footer{padding:10px 16px;color:var(--sub);font-size:12px;border-top:1px solid var(--line);background:#fff} kbd{font:11px ui-monospace,Menlo,monospace;background:#efeff2;border-radius:4px;padding:1px 5px}
+    .agent{border-bottom:1px solid var(--line);background:#fff;flex:none;display:flex;flex-direction:column;max-height:60%}
+    .agent-bar{display:flex;align-items:center;gap:8px;width:100%;border:0;background:none;padding:8px 16px;color:var(--sub);font-size:12.5px;text-align:left}
+    .agent-bar:hover{background:#fafafb} .agent-bar b{color:var(--ink);font-weight:600} .agent-ico{color:var(--accent);flex:none}
+    .agent-summary{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .dim{color:#9a9aa3}
+    .agent-ctx{display:inline-flex;align-items:center;gap:4px;background:#eaf0fd;color:#2b4bb8;border-radius:99px;padding:1px 8px 1px 6px;font-size:11.5px;font-weight:600}
+    .chev{flex:none;transition:transform .15s} .agent-bar[aria-expanded=true] .chev{transform:rotate(90deg)}
+    .agent-body{overflow:auto;padding:2px 16px 14px;overscroll-behavior:contain}
+    .settings-form fieldset{border:0;margin:0;padding:0;min-width:0}
+    .fields{display:grid;grid-template-columns:1fr 1fr;gap:8px} .fields .wide{grid-column:1/-1}
+    .fields label{display:block;font-size:11.5px;font-weight:500;color:var(--sub)}
+    .agent select,.agent input{display:block;width:100%;margin-top:3px;height:30px;padding:0 8px;border:1px solid var(--line);border-radius:7px;font:inherit;font-size:13px;color:var(--ink);background:#fff;outline:none}
+    .agent select:focus,.agent input:focus{border-color:#b9b9c3;box-shadow:0 0 0 3px rgba(0,0,0,.05)}
+    .settings-hint{font-size:12px;color:var(--sub);margin:8px 0 0}
+    .settings-form .row{margin-top:10px} .settings-status{flex:1;font-size:12px;color:var(--sub)}
+    .sm{padding:4px 11px;font-size:12.5px} .agent .link{color:var(--sub);padding:4px 6px} .agent .link:hover{color:var(--ink)}
+    .context-paths{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+    .sub-h{font-size:12px;font-weight:600} .sub-h span{font-weight:400;color:var(--sub);cursor:help}
+    .context-list{list-style:none;margin:6px 0 0;padding:0} .context-list:empty{display:none}
+    .context-list li{display:flex;align-items:center;gap:7px;padding:4px 4px 4px 6px;border-radius:7px;font-size:12.5px;min-width:0} .context-list li:hover{background:#f3f3f5}
+    .context-list svg{flex:none;color:#2b4bb8} .context-list b{font-weight:600;white-space:nowrap}
+    .context-list span{flex:1;min-width:0;color:var(--sub);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .context-list li.missing b{color:var(--sub);text-decoration:line-through} .context-list li.missing svg{color:var(--sub)}
+    .context-list button{border:0;background:none;color:var(--sub);padding:0 4px;font-size:12px;opacity:0} .context-list li:hover button,.context-list button:focus-visible{opacity:1} .context-list button:hover{color:#b42318}
+    .context-add{display:flex;gap:6px;margin-top:6px} .agent .context-add input{margin:0;flex:1;min-width:0}
+    .context-status{font-size:12px;color:#b42318;margin:6px 0 0}
+    .empty{color:var(--sub);text-align:center;margin:40px auto 0;max-width:260px;display:flex;flex-direction:column;gap:6px;font-size:12.5px} .empty b{color:var(--ink);font-size:13.5px;font-weight:600;margin-bottom:2px}
+    footer{display:flex;align-items:center;gap:8px;padding:8px 16px;color:var(--sub);font-size:12px;border-top:1px solid var(--line);background:#fff} footer>span:not(.tag){flex:1;min-width:0}
+    .reload-note{padding:7px 16px;font-size:12px;color:#7a4b00;background:#fff6e0;border-top:1px solid #f3e2b5} kbd{font:11px ui-monospace,Menlo,monospace;background:#efeff2;border-radius:4px;padding:1px 5px}
     .card{background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px;cursor:pointer;transition:box-shadow .15s}
     .card.active{box-shadow:0 0 0 2px var(--accent),0 8px 24px rgba(0,0,0,.08);cursor:default} .card.resolved{opacity:.72}
     .top{display:flex;gap:8px;align-items:flex-start;margin-bottom:8px}
-    .num,.pin{width:20px;height:20px;flex:none;border-radius:50%;background:var(--hl);color:#3b2600;font-size:11.5px;font-weight:700;display:grid;place-items:center;border:0}
+    .num,.pin{min-width:20px;height:20px;padding:0 5px;flex:none;border-radius:10px;background:var(--hl);color:#3b2600;font-size:11.5px;line-height:1;font-weight:700;font-variant-numeric:tabular-nums;display:grid;place-items:center;border:0}
     .resolved .num{background:#d5d5db;color:#555}
     .q{color:var(--sub);font-size:12.5px;border-left:2px solid #ffd27a;padding-left:8px;flex:1;white-space:pre-wrap;word-break:break-word}
     .was{display:block;margin-top:3px;font-size:11.5px;color:#9a9aa3} .was s{color:#9a9aa3}
     .tag{font-size:11px;background:#fdecea;color:#b42318;border-radius:99px;padding:1px 7px} .tag.new{background:#fbe6dd;color:var(--accent);font-weight:600}
+    .tag.shared{background:#e6f1ea;color:#24644a} .identity a{color:#2b5fd9;white-space:nowrap;text-decoration:none} .identity a:hover{text-decoration:underline} .link{border:0;background:none;padding:0;color:#2b5fd9;font-size:12px}
+    .role{font-size:10.5px;font-weight:600;color:#24644a;background:#e6f1ea;border-radius:99px;padding:0 6px} .user.other .av{background:#e6f1ea;color:#24644a}
     .msg{margin:8px 0 0} .who{display:flex;align-items:center;gap:7px;font-weight:600;font-size:12.5px}
     .av{width:20px;height:20px;border-radius:50%;display:grid;place-items:center;font-size:11px;background:#e3e8f8;color:#2b4bb8} .agent .av{background:#fbe6dd;color:var(--accent)}
     .at{color:var(--sub);font-weight:400;font-size:11.5px}

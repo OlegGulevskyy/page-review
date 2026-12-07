@@ -1,6 +1,7 @@
 // Storage.
 //
-// - ~/.page-review/db.json holds the config, the sites and the threads of proxied dev servers.
+// - ~/.page-review/db.json holds the config, the sites, the publications (see cloud.js) and the
+//   threads of proxied dev servers.
 // - Threads on served files live next to the files, in <site root>/.page-review.json, so a
 //   review is cleaned up by deleting that one file (or the directory it is in).
 // The review server is the only writer; the MCP server and the CLI talk to it over HTTP.
@@ -14,7 +15,7 @@ export const DATA_DIR = path.resolve(process.env.PAGE_REVIEW_HOME || path.join(o
 export const SITE_FILE = ".page-review.json"; // threads of a served directory
 const DB_FILE = path.join(DATA_DIR, "db.json");
 
-const empty = () => ({ config: {}, sites: {}, threads: {} });
+const empty = () => ({ config: {}, sites: {}, publications: {}, threads: {} });
 
 function readJson(file) {
   try {
@@ -44,7 +45,7 @@ export function loadDb() {
 }
 
 export function saveDb(db) {
-  const home = { config: db.config, sites: db.sites, threads: {} };
+  const home = { config: db.config, sites: db.sites, publications: db.publications, threads: {} };
   const perSite = {};
   for (const t of Object.values(db.threads)) {
     const file = siteFile(db.sites[t.siteId] || {});
@@ -76,6 +77,9 @@ export { findProjectRoot } from "./paths.js";
 
 // Thread: { id, siteId, page, anchor, status: "open"|"resolved", agent: "idle"|"pending"|"working",
 //           messages: [{ id, author: "user"|"agent", text, at }], createdAt, updatedAt }
+// A thread mirrored from a published page also has `remote` (the publication id), and its messages
+// carry `name`, plus `owner` (the publisher) or `visitor` (a browser id). People talk there; agents
+// do not answer, so those threads never need a reply.
 // `page` is the path within the site (e.g. "/report.html" or "/dashboard").
 // `anchor` is { kind: "text"|"element", selector, exact, prefix, suffix, before, after, tag, snippet, original }.
 // `before`/`after` are the page text around the anchor (whitespace collapsed), used to find it again
@@ -101,7 +105,8 @@ export function threadSummary(t, db) {
   return {
     id: t.id,
     status: t.status,
-    needs_reply: t.status === "open" && last?.author === "user",
+    needs_reply: !t.remote && t.status === "open" && last?.author === "user",
+    ...(t.remote ? { shared_url: db.publications?.[t.remote]?.url } : {}),
     page: t.page,
     file: site?.kind === "dir" ? path.join(site.root, decodeURIComponent(t.page)) : undefined,
     project_root: site?.projectRoot || site?.root || undefined,
@@ -109,7 +114,7 @@ export function threadSummary(t, db) {
     quote: t.anchor?.exact || t.anchor?.snippet || "",
     ...(t.anchor?.original ? { original_quote: t.anchor.original } : {}),
     context_paths: contextPaths(t, site).map((c) => c.path),
-    last_message: last ? `${last.author}: ${last.text}` : "",
+    last_message: last ? `${last.name || last.author}: ${last.text}` : "",
     messages: t.messages.length,
     site_context: site?.context || null,
     updated_at: t.updatedAt,

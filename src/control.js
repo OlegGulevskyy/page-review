@@ -83,11 +83,15 @@ export async function openTarget(target, webhook, context, extra = {}) {
     const site = await api("POST", "/sites", { target: u.origin, webhook, context, page: u.pathname + u.search, ...extra });
     return { site, url: `http://localhost:${site.port}${u.pathname}${u.search}` };
   }
+  const { dir, page } = localTarget(target);
+  const site = await api("POST", "/sites", { dir, webhook, context, page, ...extra });
+  return { site, url: `http://localhost:${site.port}${page}` };
+}
+
+// A file or folder as the site directory it is served from, and its page there ("/" for a folder).
+export function localTarget(target) {
   const abs = path.resolve(target.replace(/^~(?=\/)/, os.homedir()));
   if (!fs.existsSync(abs)) throw new Error(`no such file or directory: ${abs}`);
   const isDir = fs.statSync(abs).isDirectory();
-  const dir = isDir ? abs : path.dirname(abs);
-  const page = isDir ? "/" : "/" + encodeURIComponent(path.basename(abs));
-  const site = await api("POST", "/sites", { dir, webhook, context, page, ...extra });
-  return { site, url: `http://localhost:${site.port}${page}` };
+  return { dir: isDir ? abs : path.dirname(abs), page: isDir ? "/" : "/" + encodeURIComponent(path.basename(abs)) };
 }

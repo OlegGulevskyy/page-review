@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "license": "MIT",
   "keywords": ["html", "review", "comments", "claude", "codex", "mcp", "cli"],
-  "files": ["src/", "skills/", "examples/", "README.html", "PUBLISHING.html", "LICENSE"],
+  "files": ["src/", "worker/", "skills/", "examples/", "README.html", "PUBLISHING.html", "LICENSE"],
   "publishConfig": { "access": "public" },
   "description": "Comment threads on any local HTML page or dev server, answered by a coding agent over MCP",
   "type": "module",

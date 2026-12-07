@@ -39,13 +39,34 @@ export function findProjectRoot(dir) {
   }
 }
 
-// Existing paths mentioned in the user's messages of a thread, oldest first: [{ path, dir }].
+const resolve = (p, site) => path.resolve(baseOf(site), expandHome(p));
+
+// Folders (or files) set for a whole site in Agent settings: every run gets them, as if each
+// comment @-mentioned them. Stored absolute; relative input is from the project root.
+export function resolveContextPaths(list, site) {
+  if (!Array.isArray(list) || list.some((p) => typeof p !== "string")) throw new Error("context_paths must be a list of paths");
+  const out = [];
+  for (const p of list.map((p) => p.trim()).filter(Boolean)) {
+    const abs = resolve(p, site);
+    if (!fs.existsSync(abs)) throw new Error(`no such file or folder: ${tildify(abs)}`);
+    if (!out.includes(abs)) out.push(abs);
+  }
+  return out;
+}
+
+// What an agent answering a thread gets to read: the site's context paths (`site: true`), then the
+// existing paths mentioned in the user's messages, oldest first: [{ path, dir, site? }].
 export function contextPaths(thread, site) {
   const found = new Map();
+  for (const abs of site?.contextPaths || []) {
+    try {
+      found.set(abs, { path: abs, dir: fs.statSync(abs).isDirectory(), site: true });
+    } catch { /* moved or deleted since it was set */ }
+  }
   for (const m of thread?.messages || []) {
     if (m.author !== "user") continue;
     for (const p of mentions(m.text)) {
-      const abs = path.resolve(baseOf(site), expandHome(p));
+      const abs = resolve(p, site);
       if (found.has(abs)) continue;
       try {
         found.set(abs, { path: abs, dir: fs.statSync(abs).isDirectory() });

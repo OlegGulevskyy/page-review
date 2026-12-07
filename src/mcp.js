@@ -91,7 +91,7 @@ server.registerTool(
       "text first commented on when the page has since changed it), the page URL, " +
       "the local file, project_root (the project directory the file lives in: read its CLAUDE.md/AGENTS.md and search it " +
       "for context), site_context (notes on what the page is and where its source lives) and context_paths (folders or " +
-      "files the user @-mentioned for context: read them as reference, do not edit them). Marks the thread as being " +
+      "files set as the site's context or @-mentioned by the user: read them as reference, do not edit them). Marks the thread as being " +
       "worked on, so the user sees that you picked it up.",
     inputSchema: { thread_id: z.string() },
   },

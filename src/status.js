@@ -9,7 +9,7 @@ import { VERSION } from "./package.js";
 export function buildStatus(db, { running = false, active = [], port = 4848, version = VERSION, listening } = {}) {
   const all = Object.values(db.threads);
   const count = (items) => ({ open: items.filter((t) => t.status === "open").length, resolved: items.filter((t) => t.status === "resolved").length,
-    waiting: items.filter((t) => t.status === "open" && t.messages.at(-1)?.author === "user").length });
+    waiting: items.filter((t) => !t.remote && t.status === "open" && t.messages.at(-1)?.author === "user").length });
   return {
     name: "page-review", version, running, dashboard: `http://localhost:${port}/`, dataDir: DATA_DIR,
     runner: runnerConfig(db), activeRuns: active.length, counts: count(all), integrations: integrationStatus(),
@@ -17,13 +17,22 @@ export function buildStatus(db, { running = false, active = [], port = 4848, ver
       const threads = all.filter((t) => t.siteId === site.id);
       const pages = [...new Set([site.lastPage, ...threads.map((t) => t.page)].filter(Boolean))];
       const missing = site.kind === "dir" && !fs.existsSync(site.root);
+      const current = site.lastPage || pages.at(-1) || "/";
       return { id: site.id, label: site.label || (site.root ? path.basename(site.root) : site.target),
         source: site.root || site.target, project: site.projectRoot, runner: runnerConfig(db, site), counts: count(threads),
         state: missing ? "Folder missing" : !running ? "Server stopped" : listening && !listening.includes(site.id) ? "Could not start" : "Ready",
-        url: pageUrl(site, site.lastPage || pages.at(-1) || "/"),
+        url: pageUrl(site, current), file: pageFile(site, current),
         pages: pages.map((page) => ({ path: page, url: pageUrl(site, page) })) };
     }),
   };
+}
+
+// Absolute path of the HTML file a dir site serves for `page` (none for proxied sites).
+function pageFile(site, page) {
+  if (site.kind !== "dir" || !site.root) return undefined;
+  let p = decodeURIComponent(page.split(/[?#]/)[0]);
+  if (p.endsWith("/")) p += "index.html";
+  return path.join(site.root, p);
 }
 
 export const runnerLabel = (kind) => ({ claude: "Claude Code", codex: "Codex", none: "Off — comments are saved without automatic replies", webhook: "Webhook" })[kind] || kind;
@@ -49,6 +58,7 @@ export function printStatus(s) {
   for (const site of s.sites) {
     console.log(`\n  ${pc.bold(site.label)}  ${pc.dim(site.state)}`);
     console.log(`  ${site.url}\n  ${site.source}`);
+    if (site.file) console.log(`  ${site.file}`);
     console.log(`  ${site.counts.open} open · ${site.counts.waiting} awaiting reply · Replies: ${runnerLabel(site.runner.kind)}`);
   }
   console.log(`\n${pc.bold("Next steps")}\n  page-review open ./report.html   Open a file for review\n  page-review setup                Install skills or fix agent connections\n  page-review status --open        Open the browser status page\n  page-review help                 See commands and examples\n`);

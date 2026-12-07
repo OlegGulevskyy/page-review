@@ -6,7 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { mentions, contextPaths, suggestPaths } from "../src/paths.js";
+import { mentions, contextPaths, resolveContextPaths, suggestPaths } from "../src/paths.js";
 import { command, buildPrompt } from "../src/runner.js";
 
 // Not under the system temp dir: pages there count as scratch, with no neighbouring projects.
@@ -93,6 +93,23 @@ test("the prompt names the mentioned paths, fresh and resumed", () => {
   const db = { sites: { s: site }, threads: {} };
   for (const resumed of [false, true]) assert.match(buildPrompt(site, { ...thread, siteId: "s" }, db, resumed), /pointed you at `.*billing-api\/` for context.*do not edit/);
   assert.doesNotMatch(buildPrompt(site, { ...thread, siteId: "s", messages: [user("plain")] }, db, false), /pointed you at/);
+});
+
+test("a site's context paths resolve and must exist, and come with every thread before its mentions", () => {
+  assert.deepEqual(resolveContextPaths(["../billing-api", ` ${api} `, "", "src"], site), [api, path.join(project, "src")]);
+  assert.throws(() => resolveContextPaths(["../nope"], site), /no such file or folder/);
+  assert.throws(() => resolveContextPaths("../billing-api", site), /list of paths/);
+  const pinned = { ...site, contextPaths: [api, path.join(tmp, "gone")] };
+  assert.deepEqual(contextPaths({ messages: [user("see @../billing-api/routes and @../billing-api")] }, pinned), [
+    { path: api, dir: true, site: true },
+    { path: path.join(api, "routes"), dir: true },
+  ], "a missing one is skipped, and a mention of a site path is not repeated");
+  const db = { sites: { s: pinned }, threads: {} };
+  const thread = { id: "t_1", siteId: "s", page: "/a.html", messages: [user("plain")] };
+  for (const resumed of [false, true]) assert.match(buildPrompt(pinned, thread, db, resumed), /This site's context .*billing-api\/`\. Read and search there.*do not edit/);
+  assert.doesNotMatch(buildPrompt(pinned, thread, db, false), /pointed you at/);
+  const { args } = command({ kind: "claude", permissions: "accept-edits" }, "prompt", null, project, contextPaths(thread, pinned));
+  assert.equal(args[args.indexOf("--add-dir") + 1], api);
 });
 
 test.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
